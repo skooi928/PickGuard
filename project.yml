@@ -1,0 +1,24 @@
+name: PickGuardCompanion
+options:
+  bundleIdPrefix: com.pickguard
+targets:
+  PickGuardCompanion:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: PickGuardCompanion
+    info:
+      path: PickGuardCompanion/Info.plist
+      properties:
+        UILaunchScreen: {}
+        NSBluetoothAlwaysUsageDescription: "PickGuard uses Bluetooth in the background to monitor distance to your bag and sound an alarm if separated."
+        UIBackgroundModes:
+          - bluetooth-central
+          - audio
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.pickguard.companion
+        SWIFT_VERSION: "5.10"
+        CODE_SIGNING_ALLOWED: "NO"
+        CODE_SIGNING_REQUIRED: "NO"
