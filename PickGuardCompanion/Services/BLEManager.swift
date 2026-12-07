@@ -55,9 +55,10 @@ final class BLEManager: NSObject, ObservableObject {
             if !previousState.isAlarming {
                 postLocalBanner(title: nextState.title, body: nextState.subtitle)
             }
+        } else if nextState == .armed {
+            alarmManager.startArmedStandby()
         } else {
-            // Automatically silences when ESP32 transitions back to ARMED or DISARMED
-            alarmManager.stopAlarm()
+            alarmManager.stopAllAudio()
         }
     }
 
@@ -76,7 +77,7 @@ final class BLEManager: NSObject, ObservableObject {
             )
         } else {
             currentState = .disconnected
-            alarmManager.stopAlarm()
+            alarmManager.stopAllAudio()
         }
 
         // Immediately queue reconnect so returning within range auto-restores link
@@ -119,6 +120,7 @@ extension BLEManager: CBCentralManagerDelegate {
                 }
             } else {
                 self.currentState = .disconnected
+                self.alarmManager.stopAllAudio()
             }
         }
     }

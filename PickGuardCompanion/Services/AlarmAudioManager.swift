@@ -9,7 +9,10 @@ final class AlarmAudioManager: ObservableObject {
     @Published private(set) var isPlaying = false
     @Published var forceMaxVolume = true
 
-    private var audioPlayer: AVAudioPlayer?
+    private var audioEngine: AVAudioEngine?
+    private var playerNode: AVAudioPlayerNode?
+    private var sirenBuffer: AVAudioPCMBuffer?
+    private var silentBuffer: AVAudioPCMBuffer?
     private var vibrationTimer: Timer?
     private var volumeView: MPVolumeView?
     private var previousVolume: Float?
@@ -17,19 +20,32 @@ final class AlarmAudioManager: ObservableObject {
     init() {
         configureAudioSession()
         installVolumeController()
-        prepareSirenPlayer()
+        setupAudioEngine()
         observeInterruptions()
     }
 
     func configureAudioSession() {
         let session = AVAudioSession.sharedInstance()
         do {
-            // .playback bypasses the hardware Silent/Ring switch and allows background audio
             try session.setCategory(.playback, mode: .default, options: [])
             try session.setActive(true)
         } catch {
             print("[Audio] Failed to configure AVAudioSession: \(error)")
         }
+    }
+
+    /// Keeps AVAudioSession alive in the background while Armed using a 0.0-gain silent loop.
+    func startArmedStandby() {
+        stopAlarm(resumeStandby: false)
+        configureAudioSession()
+        playLoopingBuffer(silentBuffer)
+    }
+
+    /// Stops all audio and restores volume when Disarmed or Disconnected.
+    func stopAllAudio() {
+        stopAlarm(resumeStandby: false)
+        playerNode?.stop()
+        audioEngine?.pause()
     }
 
     func startAlarm() {
@@ -41,35 +57,98 @@ final class AlarmAudioManager: ObservableObject {
             setSystemVolume(1.0, savePrevious: true)
         }
 
-        if audioPlayer == nil {
-            prepareSirenPlayer()
-        }
-        audioPlayer?.currentTime = 0
-        audioPlayer?.play()
+        playLoopingBuffer(sirenBuffer)
 
-        // Continuous vibration loop
-        AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
+        AudioServicesPlayAlertSound(SystemSoundID(1005))
         vibrationTimer?.invalidate()
         vibrationTimer = Timer.scheduledTimer(withTimeInterval: 0.8, repeats: true) { _ in
             AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
         }
     }
 
-    func stopAlarm() {
-        guard isPlaying else { return }
-        isPlaying = false
+    func stopAlarm(resumeStandby: Bool = true) {
+        if isPlaying {
+            isPlaying = false
+            vibrationTimer?.invalidate()
+            vibrationTimer = nil
 
-        audioPlayer?.stop()
-        vibrationTimer?.invalidate()
-        vibrationTimer = nil
+            if let prev = previousVolume {
+                setSystemVolume(prev, savePrevious: false)
+                previousVolume = nil
+            }
+        }
 
-        if let prev = previousVolume {
-            setSystemVolume(prev, savePrevious: false)
-            previousVolume = nil
+        if resumeStandby {
+            playLoopingBuffer(silentBuffer)
+        } else {
+            playerNode?.stop()
         }
     }
 
-    // MARK: - System Volume Override via MPVolumeView
+    // MARK: - Audio Engine Helpers
+
+    private func playLoopingBuffer(_ buffer: AVAudioPCMBuffer?) {
+        if audioEngine == nil || playerNode == nil || sirenBuffer == nil || silentBuffer == nil {
+            setupAudioEngine()
+        }
+        guard let engine = audioEngine, let player = playerNode, let targetBuffer = buffer else { return }
+
+        do {
+            if !engine.isRunning {
+                try engine.start()
+            }
+            player.stop()
+            player.scheduleBuffer(targetBuffer, at: nil, options: .loops, completionHandler: nil)
+            player.play()
+        } catch {
+            print("[Audio] Engine start failed: \(error)")
+        }
+    }
+
+    private func setupAudioEngine() {
+        let engine = AVAudioEngine()
+        let player = AVAudioPlayerNode()
+        let sampleRate: Double = 44100.0
+
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1) else {
+            return
+        }
+
+        // 1. Loud Siren Buffer (0.6s alternating 3200 Hz / 2400 Hz)
+        let sirenFrames = AVAudioFrameCount(sampleRate * 0.6)
+        if let sBuf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: sirenFrames) {
+            sBuf.frameLength = sirenFrames
+            if let ch = sBuf.floatChannelData?[0] {
+                for i in 0..<Int(sirenFrames) {
+                    let t = Double(i) / sampleRate
+                    let freq = (t < 0.3) ? 3200.0 : 2400.0
+                    ch[i] = Float(sin(2.0 * .pi * freq * t)) * 0.95
+                }
+            }
+            self.sirenBuffer = sBuf
+        }
+
+        // 2. Zero-Amplitude Silent Standby Buffer (1.0s)
+        let silentFrames = AVAudioFrameCount(sampleRate * 1.0)
+        if let zBuf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: silentFrames) {
+            zBuf.frameLength = silentFrames
+            if let ch = zBuf.floatChannelData?[0] {
+                for i in 0..<Int(silentFrames) {
+                    ch[i] = 0.0
+                }
+            }
+            self.silentBuffer = zBuf
+        }
+
+        engine.attach(player)
+        engine.connect(player, to: engine.mainMixerNode, format: format)
+        engine.prepare()
+
+        self.audioEngine = engine
+        self.playerNode = player
+    }
+
+    // MARK: - System Volume Override (Works While Foregrounded)
 
     private func installVolumeController() {
         let view = MPVolumeView(frame: CGRect(x: -100, y: -100, width: 1, height: 1))
@@ -95,71 +174,23 @@ final class AlarmAudioManager: ObservableObject {
         }
     }
 
-    // MARK: - In-Memory PCM WAV Siren Generator
-
-    private func prepareSirenPlayer() {
-        let wavData = generateSirenWAV(sampleRate: 44100, durationSeconds: 1.0)
-        do {
-            let player = try AVAudioPlayer(data: wavData)
-            player.numberOfLoops = -1 // Loop indefinitely until stopAlarm()
-            player.volume = 1.0
-            player.prepareToPlay()
-            self.audioPlayer = player
-        } catch {
-            print("[Audio] Failed to create AVAudioPlayer: \(error)")
-        }
-    }
-
-    private func generateSirenWAV(sampleRate: Int, durationSeconds: Double) -> Data {
-        let totalSamples = Int(Double(sampleRate) * durationSeconds)
-        var pcmData = Data(capacity: totalSamples * 2)
-
-        for i in 0..<totalSamples {
-            let t = Double(i) / Double(sampleRate)
-            // Alternate between 3200 Hz and 2400 Hz every 0.15s (matches ESP32 buzzer cadence)
-            let cycle = Int(t / 0.15) % 2
-            let freq = (cycle == 0) ? 3200.0 : 2400.0
-            let sample = sin(2.0 * .pi * freq * t)
-            let intSample = Int16(max(-32767, min(32767, sample * 32767.0)))
-            withUnsafeBytes(of: intSample.littleEndian) { pcmData.append(contentsOf: $0) }
-        }
-
-        // Standard 44-byte RIFF/WAVE header
-        var header = Data()
-        let byteRate = UInt32(sampleRate * 2)
-        let dataSize = UInt32(pcmData.count)
-        let chunkSize = 36 + dataSize
-
-        header.append("RIFF".data(using: .ascii)!)
-        withUnsafeBytes(of: chunkSize.littleEndian) { header.append(contentsOf: $0) }
-        header.append("WAVEfmt ".data(using: .ascii)!)
-        withUnsafeBytes(of: UInt32(16).littleEndian) { header.append(contentsOf: $0) }
-        withUnsafeBytes(of: UInt16(1).littleEndian) { header.append(contentsOf: $0) } // PCM
-        withUnsafeBytes(of: UInt16(1).littleEndian) { header.append(contentsOf: $0) } // Mono
-        withUnsafeBytes(of: UInt32(sampleRate).littleEndian) { header.append(contentsOf: $0) }
-        withUnsafeBytes(of: byteRate.littleEndian) { header.append(contentsOf: $0) }
-        withUnsafeBytes(of: UInt16(2).littleEndian) { header.append(contentsOf: $0) } // Block align
-        withUnsafeBytes(of: UInt16(16).littleEndian) { header.append(contentsOf: $0) } // Bits/sample
-        header.append("data".data(using: .ascii)!)
-        withUnsafeBytes(of: dataSize.littleEndian) { header.append(contentsOf: $0) }
-
-        return header + pcmData
-    }
-
     private func observeInterruptions() {
         NotificationCenter.default.addObserver(
             forName: AVAudioSession.interruptionNotification,
             object: nil,
             queue: .main
         ) { [weak self] notification in
-            guard let self,
-                  let info = notification.userInfo,
+            guard let info = notification.userInfo,
                   let typeVal = info[AVAudioSessionInterruptionTypeKey] as? UInt,
                   let type = AVAudioSession.InterruptionType(rawValue: typeVal) else { return }
 
-            if type == .ended && self.isPlaying {
-                self.configureAudioSession()
-                self.audioPlayer?.play()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if type == .ended {
+                    self.configureAudioSession()
+                    try? self.audioEngine?.start()
+                    self.playerNode?.play()
+                }
             }
         }
     }

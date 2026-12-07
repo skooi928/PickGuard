@@ -64,7 +64,7 @@ struct ContentView: View {
                     Button {
                         alarmManager.startAlarm()
                         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-                            alarmManager.stopAlarm()
+                            alarmManager.stopAlarm(resumeStandby: bleManager.currentState == .armed)
                         }
                     } label: {
                         Label("Test Max-Volume Siren", systemImage: "speaker.wave.3.fill")
