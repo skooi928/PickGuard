@@ -13,7 +13,7 @@ final class AlarmAudioManager: ObservableObject {
     private var playerNode: AVAudioPlayerNode?
     private var sirenBuffer: AVAudioPCMBuffer?
     private var silentBuffer: AVAudioPCMBuffer?
-    private var vibrationTimer: Timer?
+    private var alarmTimer: DispatchSourceTimer?
     private var volumeView: MPVolumeView?
     private var previousVolume: Float?
 
@@ -27,18 +27,18 @@ final class AlarmAudioManager: ObservableObject {
     func configureAudioSession() {
         let session = AVAudioSession.sharedInstance()
         do {
-            try session.setCategory(.playback, mode: .default, options: [])
+            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
             try session.setActive(true)
         } catch {
             print("[Audio] Failed to configure AVAudioSession: \(error)")
         }
     }
 
-    /// Keeps AVAudioSession alive in the background while Armed using a 0.0-gain silent loop.
+    /// Keeps AVAudioSession alive while Armed using an inaudible low-level buffer.
     func startArmedStandby() {
         stopAlarm(resumeStandby: false)
         configureAudioSession()
-        playLoopingBuffer(silentBuffer)
+        _ = playLoopingBuffer(silentBuffer)
     }
 
     /// Stops all audio and restores volume when Disarmed or Disconnected.
@@ -57,20 +57,29 @@ final class AlarmAudioManager: ObservableObject {
             setSystemVolume(1.0, savePrevious: true)
         }
 
-        playLoopingBuffer(sirenBuffer)
+        let engineRunning = playLoopingBuffer(sirenBuffer)
 
-        AudioServicesPlayAlertSound(SystemSoundID(1005))
-        vibrationTimer?.invalidate()
-        vibrationTimer = Timer.scheduledTimer(withTimeInterval: 0.8, repeats: true) { _ in
+        // Repeating main-queue timer fires reliably even when the screen is locked
+        alarmTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now(), repeating: 0.9)
+        timer.setEventHandler { [weak self] in
+            guard let self, self.isPlaying else { return }
             AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
+            // If iOS blocked AVAudioEngine in the background, repeat the audible alert chime
+            if !engineRunning && !(self.audioEngine?.isRunning ?? false) {
+                AudioServicesPlayAlertSound(SystemSoundID(1005))
+            }
         }
+        alarmTimer = timer
+        timer.resume()
     }
 
     func stopAlarm(resumeStandby: Bool = true) {
         if isPlaying {
             isPlaying = false
-            vibrationTimer?.invalidate()
-            vibrationTimer = nil
+            alarmTimer?.cancel()
+            alarmTimer = nil
 
             if let prev = previousVolume {
                 setSystemVolume(prev, savePrevious: false)
@@ -79,7 +88,7 @@ final class AlarmAudioManager: ObservableObject {
         }
 
         if resumeStandby {
-            playLoopingBuffer(silentBuffer)
+            _ = playLoopingBuffer(silentBuffer)
         } else {
             playerNode?.stop()
         }
@@ -87,11 +96,14 @@ final class AlarmAudioManager: ObservableObject {
 
     // MARK: - Audio Engine Helpers
 
-    private func playLoopingBuffer(_ buffer: AVAudioPCMBuffer?) {
+    @discardableResult
+    private func playLoopingBuffer(_ buffer: AVAudioPCMBuffer?) -> Bool {
         if audioEngine == nil || playerNode == nil || sirenBuffer == nil || silentBuffer == nil {
             setupAudioEngine()
         }
-        guard let engine = audioEngine, let player = playerNode, let targetBuffer = buffer else { return }
+        guard let engine = audioEngine, let player = playerNode, let targetBuffer = buffer else {
+            return false
+        }
 
         do {
             if !engine.isRunning {
@@ -100,8 +112,10 @@ final class AlarmAudioManager: ObservableObject {
             player.stop()
             player.scheduleBuffer(targetBuffer, at: nil, options: .loops, completionHandler: nil)
             player.play()
+            return engine.isRunning
         } catch {
             print("[Audio] Engine start failed: \(error)")
+            return false
         }
     }
 
@@ -128,13 +142,13 @@ final class AlarmAudioManager: ObservableObject {
             self.sirenBuffer = sBuf
         }
 
-        // 2. Zero-Amplitude Silent Standby Buffer (1.0s)
+        // 2. Near-Zero Standby Buffer (non-zero 1e-5 prevents iOS from suspending silent streams)
         let silentFrames = AVAudioFrameCount(sampleRate * 1.0)
         if let zBuf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: silentFrames) {
             zBuf.frameLength = silentFrames
             if let ch = zBuf.floatChannelData?[0] {
                 for i in 0..<Int(silentFrames) {
-                    ch[i] = 0.0
+                    ch[i] = (i % 2 == 0) ? 1e-5 : -1e-5
                 }
             }
             self.silentBuffer = zBuf
@@ -148,7 +162,7 @@ final class AlarmAudioManager: ObservableObject {
         self.playerNode = player
     }
 
-    // MARK: - System Volume Override (Works While Foregrounded)
+    // MARK: - System Volume Override
 
     private func installVolumeController() {
         let view = MPVolumeView(frame: CGRect(x: -100, y: -100, width: 1, height: 1))
