@@ -20,6 +20,7 @@ final class BLEManager: NSObject, ObservableObject {
     @Published private(set) var homeRadiusMeters: Double = 50.0
     @Published private(set) var homeDistanceMeters: Double?
     @Published private(set) var savedHomeCoordinate: CLLocationCoordinate2D?
+    @Published private(set) var espVolume: Int = 100
 
     private var central: CBCentralManager!
     private var peripheral: CBPeripheral?
@@ -52,6 +53,12 @@ final class BLEManager: NSObject, ObservableObject {
 
     func setArmed(_ arm: Bool) {
         writeCommand(arm ? "ARM:1" : "ARM:0")
+    }
+
+    func stepEspVolume(by delta: Int) {
+        let next = min(max(espVolume + delta, 0), 100)
+        espVolume = next
+        writeCommand("VOL:\(next)")
     }
 
     func setAlertLimit(_ meters: Double) {
@@ -139,7 +146,7 @@ final class BLEManager: NSObject, ObservableObject {
 
     // MARK: - Telemetry & State Machine Parsing
 
-    // Expected format: STATE,dist,rssi,limit,tx1m,hrad,hset,hdist
+    // Expected format: STATE,dist,rssi,limit,tx1m,hrad,hset,hdist,vol
     private func parseTelemetry(_ raw: String) {
         let parts = raw.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ",")
         guard let stateToken = parts.first,
@@ -172,6 +179,10 @@ final class BLEManager: NSObject, ObservableObject {
             } else {
                 homeDistanceMeters = nil
             }
+        }
+
+        if parts.count >= 9, let vol = Int(parts[8]) {
+            espVolume = vol
         }
 
         if nextState.isAlarming {

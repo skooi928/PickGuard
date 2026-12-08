@@ -9,7 +9,6 @@ struct ContentView: View {
     @State private var showHomeMapPicker = false
     @State private var showCalibrateAlert = false
 
-    // Local slider states while dragging so 500 ms telemetry doesn't fight user touch
     @State private var draftLimit: Double = 1.5
     @State private var isDraggingLimit = false
 
@@ -23,12 +22,10 @@ struct ContentView: View {
                 Section {
                     VStack(spacing: 12) {
                         ZStack {
-                            // Outer 12 m reference ring
                             Circle()
                                 .stroke(Color.secondary.opacity(0.25), lineWidth: 1.5)
                                 .frame(width: 170, height: 170)
 
-                            // Dashed Alert Threshold Ring
                             let maxMeters = 12.0
                             let activeLimit = isDraggingLimit ? draftLimit : bleManager.alertLimitMeters
                             let limitDiameter = max(24, min(170, (activeLimit / maxMeters) * 170))
@@ -37,12 +34,10 @@ struct ContentView: View {
                                 .foregroundStyle(.orange)
                                 .frame(width: limitDiameter, height: limitDiameter)
 
-                            // Center ESP32 Dot
                             Circle()
                                 .fill(Color.primary)
                                 .frame(width: 10, height: 10)
 
-                            // Phone Distance Indicator Dot
                             if let dist = bleManager.estimatedDistance {
                                 let radius = min(dist / maxMeters, 1.0) * 85.0
                                 Circle()
@@ -80,7 +75,7 @@ struct ContentView: View {
                         Button(role: .destructive) {
                             bleManager.manualSilence()
                         } label: {
-                            Label("Silence Alarm Now", systemImage: "speaker.slash.fill")
+                            Label("Silence Phone Alarm Now", systemImage: "speaker.slash.fill")
                                 .font(.headline)
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 6)
@@ -102,7 +97,46 @@ struct ContentView: View {
                     .disabled(!bleManager.isConnected)
                 }
 
-                // 3. Proximity Threshold & Calibration
+                // 3. ESP32 Buzzer Volume Controls
+                Section("ESP32 Buzzer Volume") {
+                    HStack {
+                        Label(
+                            bleManager.espVolume == 0 ? "ESP32 Muted (Phone Only)" : "Alarm Volume",
+                            systemImage: bleManager.espVolume == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill"
+                        )
+                        Spacer()
+                        Text("\(bleManager.espVolume)%")
+                            .font(.headline)
+                            .monospacedDigit()
+                            .foregroundStyle(bleManager.espVolume == 0 ? .orange : .secondary)
+                    }
+
+                    HStack(spacing: 12) {
+                        Button {
+                            bleManager.stepEspVolume(by: -20)
+                        } label: {
+                            Label("Lower", systemImage: "speaker.minus.fill")
+                                .font(.subheadline.bold())
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(!bleManager.isConnected || bleManager.espVolume <= 0)
+
+                        Button {
+                            bleManager.stepEspVolume(by: 20)
+                        } label: {
+                            Label("Increase", systemImage: "speaker.plus.fill")
+                                .font(.subheadline.bold())
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(!bleManager.isConnected || bleManager.espVolume >= 100)
+                    }
+                }
+
+                // 4. Proximity Threshold & Calibration
                 Section("Proximity Threshold") {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
@@ -134,7 +168,7 @@ struct ContentView: View {
                     .disabled(!bleManager.isConnected)
                 }
 
-                // 4. Home Geofence (Auto-Arm / Disarm)
+                // 5. Home Geofence (Auto-Arm / Disarm)
                 Section("Home Geofence (Auto-Arm / Disarm)") {
                     Button {
                         showHomeMapPicker = true
@@ -191,7 +225,7 @@ struct ContentView: View {
                     }
                 }
 
-                // 5. Audio & Diagnostics
+                // 6. Phone Audio & Diagnostics
                 Section("Phone Alarm & GPS") {
                     Toggle("Override Low Volume on Alarm", isOn: $alarmManager.forceMaxVolume)
 
@@ -215,7 +249,7 @@ struct ContentView: View {
                             alarmManager.stopAlarm(resumeStandby: bleManager.currentState == .armed)
                         }
                     } label: {
-                        Label("Test Max-Volume Siren", systemImage: "speaker.wave.3.fill")
+                        Label("Test Max-Volume Phone Siren", systemImage: "speaker.wave.3.fill")
                     }
                 }
             }
