@@ -1,26 +1,38 @@
 import Foundation
 import CoreBluetooth
+import CoreLocation
 import UserNotifications
 
 @MainActor
 final class BLEManager: NSObject, ObservableObject {
-    static let serviceUUID = CBUUID(string: "4fafc201-1fb5-459e-8fcc-c5c9c331914b")
+    static let serviceUUID    = CBUUID(string: "4fafc201-1fb5-459e-8fcc-c5c9c331914b")
     static let statusCharUUID = CBUUID(string: "828917c1-ea55-4d4a-a66e-fd202cea0645")
+    static let cmdCharUUID    = CBUUID(string: "9a48ecba-2e92-432f-8d0a-2e5714c30101")
     private static let restoreID = "com.pickguard.central.restore"
 
     @Published private(set) var currentState: PickGuardState = .disconnected
     @Published private(set) var bluetoothReady = false
-    @Published private(set) var lastRSSI: Int?
+    @Published private(set) var isConnected = false
+    @Published private(set) var estimatedDistance: Double?
+    @Published private(set) var espRSSI: Int?
+    @Published private(set) var alertLimitMeters: Double = 1.5
+    @Published private(set) var calibratedTx1m: Int = -59
+    @Published private(set) var homeRadiusMeters: Double = 50.0
+    @Published private(set) var homeDistanceMeters: Double?
+    @Published private(set) var savedHomeCoordinate: CLLocationCoordinate2D?
 
     private var central: CBCentralManager!
     private var peripheral: CBPeripheral?
     private var statusCharacteristic: CBCharacteristic?
-    private var rssiTimer: Timer?
+    private var cmdCharacteristic: CBCharacteristic?
+    private var pendingLocation: CLLocation?
+    private var pendingHomePayload: String?
     private let alarmManager: AlarmAudioManager
 
     init(alarmManager: AlarmAudioManager) {
         self.alarmManager = alarmManager
         super.init()
+        loadSavedHome()
         self.central = CBCentralManager(
             delegate: self,
             queue: nil,
@@ -30,25 +42,137 @@ final class BLEManager: NSObject, ObservableObject {
 
     func startScanning() {
         guard central.state == .poweredOn else { return }
-        // Scanning with explicit service UUID works reliably in iOS background mode
         central.scanForPeripherals(
             withServices: [Self.serviceUUID],
             options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]
         )
     }
 
-    func manualSilence() {
-        alarmManager.stopAlarm()
+    // MARK: - Remote Dashboard Controls over BLE
+
+    func setArmed(_ arm: Bool) {
+        writeCommand(arm ? "ARM:1" : "ARM:0")
     }
 
-    // MARK: - State Machine Evaluation
+    func setAlertLimit(_ meters: Double) {
+        let clamped = min(max(meters, 0.5), 20.0)
+        alertLimitMeters = clamped
+        writeCommand(String(format: "LIMIT:%.1f", locale: Locale(identifier: "en_US_POSIX"), clamped))
+    }
 
-    private func applyRemoteStateString(_ raw: String) {
-        let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let nextState = PickGuardState(rawValue: cleaned) else { return }
+    func setHomeRadius(_ meters: Double) {
+        let clamped = min(max(meters, 20.0), 500.0)
+        homeRadiusMeters = clamped
+        writeCommand(String(format: "HRAD:%.0f", locale: Locale(identifier: "en_US_POSIX"), clamped))
+    }
+
+    func calibrateAt1Meter() {
+        writeCommand("CAL")
+    }
+
+    func manualSilence() {
+        alarmManager.stopAlarm(resumeStandby: currentState == .armed)
+    }
+
+    func sendLocation(_ location: CLLocation) {
+        pendingLocation = location
+        let payload = String(
+            format: "%.6f,%.6f",
+            locale: Locale(identifier: "en_US_POSIX"),
+            location.coordinate.latitude,
+            location.coordinate.longitude
+        )
+        writeCommand(payload)
+    }
+
+    func setHomeLocation(_ coordinate: CLLocationCoordinate2D) {
+        savedHomeCoordinate = coordinate
+        UserDefaults.standard.set(true, forKey: "pg_home_set")
+        UserDefaults.standard.set(coordinate.latitude, forKey: "pg_home_lat")
+        UserDefaults.standard.set(coordinate.longitude, forKey: "pg_home_lon")
+
+        let payload = String(
+            format: "HOME:%.6f,%.6f",
+            locale: Locale(identifier: "en_US_POSIX"),
+            coordinate.latitude,
+            coordinate.longitude
+        )
+        pendingHomePayload = payload
+        writeCommand(payload)
+    }
+
+    func clearHomeLocation() {
+        savedHomeCoordinate = nil
+        homeDistanceMeters = nil
+        UserDefaults.standard.set(false, forKey: "pg_home_set")
+        UserDefaults.standard.removeObject(forKey: "pg_home_lat")
+        UserDefaults.standard.removeObject(forKey: "pg_home_lon")
+
+        pendingHomePayload = "CLEAR_HOME"
+        writeCommand("CLEAR_HOME")
+    }
+
+    private func loadSavedHome() {
+        if UserDefaults.standard.bool(forKey: "pg_home_set") {
+            let lat = UserDefaults.standard.double(forKey: "pg_home_lat")
+            let lon = UserDefaults.standard.double(forKey: "pg_home_lon")
+            if lat != 0.0 || lon != 0.0 {
+                savedHomeCoordinate = CLLocationCoordinate2D(latitude: lat, longitude: lon)
+            }
+        }
+    }
+
+    private func writeCommand(_ payload: String) {
+        guard let p = peripheral,
+              p.state == .connected,
+              let cmdChar = cmdCharacteristic,
+              let data = payload.data(using: .utf8) else { return }
+
+        let writeType: CBCharacteristicWriteType = cmdChar.properties.contains(.writeWithoutResponse)
+            ? .withoutResponse
+            : .withResponse
+        p.writeValue(data, for: cmdChar, type: writeType)
+        if payload == pendingHomePayload {
+            pendingHomePayload = nil
+        }
+    }
+
+    // MARK: - Telemetry & State Machine Parsing
+
+    // Expected format: STATE,dist,rssi,limit,tx1m,hrad,hset,hdist
+    private func parseTelemetry(_ raw: String) {
+        let parts = raw.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ",")
+        guard let stateToken = parts.first,
+              let nextState = PickGuardState(rawValue: String(stateToken)) else { return }
 
         let previousState = currentState
         currentState = nextState
+
+        if parts.count >= 8 {
+            if let dist = Double(parts[1]), dist >= 0 {
+                estimatedDistance = dist
+            } else {
+                estimatedDistance = nil
+            }
+            if let rssi = Int(parts[2]), rssi != 0 {
+                espRSSI = rssi
+            }
+            if let lim = Double(parts[3]) {
+                alertLimitMeters = lim
+            }
+            if let tx = Int(parts[4]) {
+                calibratedTx1m = tx
+            }
+            if let hrad = Double(parts[5]) {
+                homeRadiusMeters = hrad
+            }
+            let hset = (parts[6] == "1")
+            if hset, let hdist = Double(parts[7]), hdist >= 0 {
+                homeDistanceMeters = hdist
+            } else {
+                homeDistanceMeters = nil
+            }
+        }
 
         if nextState.isAlarming {
             alarmManager.startAlarm()
@@ -64,9 +188,10 @@ final class BLEManager: NSObject, ObservableObject {
 
     private func handleUnexpectedDisconnect() {
         let wasArmed = (currentState == .armed || currentState == .alarmDistance)
-        rssiTimer?.invalidate()
-        rssiTimer = nil
-        lastRSSI = nil
+        isConnected = false
+        estimatedDistance = nil
+        espRSSI = nil
+        cmdCharacteristic = nil
 
         if wasArmed {
             currentState = .alarmLost
@@ -80,7 +205,6 @@ final class BLEManager: NSObject, ObservableObject {
             alarmManager.stopAllAudio()
         }
 
-        // Immediately queue reconnect so returning within range auto-restores link
         if let p = peripheral {
             central.connect(p, options: nil)
         } else {
@@ -88,18 +212,11 @@ final class BLEManager: NSObject, ObservableObject {
         }
     }
 
-    private func startRSSIPolling(for peripheral: CBPeripheral) {
-        rssiTimer?.invalidate()
-        rssiTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak peripheral] _ in
-            peripheral?.readRSSI()
-        }
-    }
-
     private func postLocalBanner(title: String, body: String) {
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
-        content.sound = nil // Audio is handled directly by AlarmAudioManager at max volume
+        content.sound = nil
         let req = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
         UNUserNotificationCenter.current().add(req)
     }
@@ -119,6 +236,7 @@ extension BLEManager: CBCentralManagerDelegate {
                     self.startScanning()
                 }
             } else {
+                self.isConnected = false
                 self.currentState = .disconnected
                 self.alarmManager.stopAllAudio()
             }
@@ -132,6 +250,7 @@ extension BLEManager: CBCentralManagerDelegate {
             self.peripheral = restored
             restored.delegate = self
             if restored.state == .connected {
+                self.isConnected = true
                 restored.discoverServices([Self.serviceUUID])
             } else {
                 central.connect(restored, options: nil)
@@ -158,8 +277,8 @@ extension BLEManager: CBCentralManagerDelegate {
 
     nonisolated func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         Task { @MainActor in
+            self.isConnected = true
             peripheral.discoverServices([Self.serviceUUID])
-            self.startRSSIPolling(for: peripheral)
         }
     }
 
@@ -179,7 +298,7 @@ extension BLEManager: CBCentralManagerDelegate {
 extension BLEManager: CBPeripheralDelegate {
     nonisolated func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
         guard let service = peripheral.services?.first(where: { $0.uuid == Self.serviceUUID }) else { return }
-        peripheral.discoverCharacteristics([Self.statusCharUUID], for: service)
+        peripheral.discoverCharacteristics([Self.statusCharUUID, Self.cmdCharUUID], for: service)
     }
 
     nonisolated func peripheral(
@@ -187,13 +306,24 @@ extension BLEManager: CBPeripheralDelegate {
         didDiscoverCharacteristicsFor service: CBService,
         error: Error?
     ) {
-        guard let char = service.characteristics?.first(where: { $0.uuid == Self.statusCharUUID }) else { return }
+        guard let chars = service.characteristics else { return }
         Task { @MainActor in
-            self.statusCharacteristic = char
+            for char in chars {
+                if char.uuid == Self.statusCharUUID {
+                    self.statusCharacteristic = char
+                    peripheral.readValue(for: char)
+                    peripheral.setNotifyValue(true, for: char)
+                } else if char.uuid == Self.cmdCharUUID {
+                    self.cmdCharacteristic = char
+                    if let homeCmd = self.pendingHomePayload {
+                        self.writeCommand(homeCmd)
+                    }
+                    if let loc = self.pendingLocation {
+                        self.sendLocation(loc)
+                    }
+                }
+            }
         }
-        // Read initial state immediately AND subscribe to future NOTIFY pushes
-        peripheral.readValue(for: char)
-        peripheral.setNotifyValue(true, for: char)
     }
 
     nonisolated func peripheral(
@@ -203,17 +333,10 @@ extension BLEManager: CBPeripheralDelegate {
     ) {
         guard characteristic.uuid == Self.statusCharUUID,
               let data = characteristic.value,
-              let stateStr = String(data: data, encoding: .utf8) else { return }
+              let telemetryStr = String(data: data, encoding: .utf8) else { return }
 
         Task { @MainActor in
-            self.applyRemoteStateString(stateStr)
-        }
-    }
-
-    nonisolated func peripheral(_ peripheral: CBPeripheral, didReadRSSI RSSI: NSNumber, error: Error?) {
-        guard error == nil else { return }
-        Task { @MainActor in
-            self.lastRSSI = RSSI.intValue
+            self.parseTelemetry(telemetryStr)
         }
     }
 }
