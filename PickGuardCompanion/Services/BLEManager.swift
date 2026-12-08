@@ -5,9 +5,9 @@ import UserNotifications
 
 @MainActor
 final class BLEManager: NSObject, ObservableObject {
-    static let serviceUUID    = CBUUID(string: "4fafc201-1fb5-459e-8fcc-c5c9c331914b")
-    static let statusCharUUID = CBUUID(string: "828917c1-ea55-4d4a-a66e-fd202cea0645")
-    static let cmdCharUUID    = CBUUID(string: "9a48ecba-2e92-432f-8d0a-2e5714c30101")
+    nonisolated static let serviceUUID    = CBUUID(string: "4fafc201-1fb5-459e-8fcc-c5c9c331914b")
+    nonisolated static let statusCharUUID = CBUUID(string: "828917c1-ea55-4d4a-a66e-fd202cea0645")
+    nonisolated static let cmdCharUUID    = CBUUID(string: "9a48ecba-2e92-432f-8d0a-2e5714c30101")
     private static let restoreID = "com.pickguard.central.restore"
 
     @Published private(set) var currentState: PickGuardState = .disconnected
