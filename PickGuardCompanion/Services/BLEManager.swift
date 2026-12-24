@@ -2,6 +2,7 @@ import Foundation
 import CoreBluetooth
 import CoreLocation
 import UserNotifications
+import LocalAuthentication
 
 @MainActor
 final class BLEManager: NSObject, ObservableObject {
@@ -21,6 +22,9 @@ final class BLEManager: NSObject, ObservableObject {
     @Published private(set) var homeDistanceMeters: Double?
     @Published private(set) var savedHomeCoordinate: CLLocationCoordinate2D?
     @Published private(set) var espVolume: Int = 100
+    @Published private(set) var requiresAuthenticatedSilence =
+        UserDefaults.standard.bool(forKey: "pg_confirmed_alarm_pending")
+    @Published private(set) var authenticationError: String?
 
     private var central: CBCentralManager!
     private var peripheral: CBPeripheral?
@@ -29,11 +33,19 @@ final class BLEManager: NSObject, ObservableObject {
     private var pendingLocation: CLLocation?
     private var pendingHomePayload: String?
     private let alarmManager: AlarmAudioManager
+    private var confirmationAcknowledged =
+        UserDefaults.standard.bool(forKey: "pg_confirmed_alarm_acknowledged")
 
     init(alarmManager: AlarmAudioManager) {
         self.alarmManager = alarmManager
         super.init()
         loadSavedHome()
+        if requiresAuthenticatedSilence || confirmationAcknowledged {
+            currentState = .alarmConfirmed
+            if requiresAuthenticatedSilence {
+                alarmManager.startAlarm()
+            }
+        }
         self.central = CBCentralManager(
             delegate: self,
             queue: nil,
@@ -78,7 +90,37 @@ final class BLEManager: NSObject, ObservableObject {
     }
 
     func manualSilence() {
+        guard !requiresAuthenticatedSilence else { return }
         alarmManager.stopAlarm(resumeStandby: currentState == .armed)
+    }
+
+    func authenticateAndSilence() async {
+        authenticationError = nil
+        let context = LAContext()
+        var evaluationError: NSError?
+        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &evaluationError) else {
+            authenticationError = evaluationError?.localizedDescription ?? "Device authentication is unavailable."
+            return
+        }
+
+        do {
+            guard try await context.evaluatePolicy(
+                .deviceOwnerAuthentication,
+                localizedReason: "Authenticate to silence the confirmed pickpocket alarm."
+            ) else {
+                authenticationError = "Authentication was not completed."
+                return
+            }
+
+            requiresAuthenticatedSilence = false
+            UserDefaults.standard.set(false, forKey: "pg_confirmed_alarm_pending")
+            confirmationAcknowledged = true
+            UserDefaults.standard.set(true, forKey: "pg_confirmed_alarm_acknowledged")
+            alarmManager.stopAlarm(resumeStandby: false)
+            writeCommand("ACK_CONFIRMATION")
+        } catch {
+            authenticationError = error.localizedDescription
+        }
     }
 
     func sendLocation(_ location: CLLocation) {
@@ -186,15 +228,39 @@ final class BLEManager: NSObject, ObservableObject {
             espVolume = vol
         }
 
-        if nextState.isAlarming {
+        if nextState == .alarmConfirmed {
+            if confirmationAcknowledged {
+                writeCommand("ACK_CONFIRMATION")
+            } else {
+                requiresAuthenticatedSilence = true
+                UserDefaults.standard.set(true, forKey: "pg_confirmed_alarm_pending")
+                alarmManager.startAlarm()
+                if !previousState.isAlarming {
+                    postLocalBanner(title: nextState.title, body: nextState.subtitle)
+                }
+            }
+        } else if requiresAuthenticatedSilence {
+            currentState = .alarmConfirmed
+            alarmManager.startAlarm()
+        } else if nextState.isAlarming {
+            if confirmationAcknowledged {
+                confirmationAcknowledged = false
+                UserDefaults.standard.set(false, forKey: "pg_confirmed_alarm_acknowledged")
+            }
             alarmManager.startAlarm()
             if !previousState.isAlarming {
                 postLocalBanner(title: nextState.title, body: nextState.subtitle)
             }
-        } else if nextState == .armed {
-            alarmManager.startArmedStandby()
         } else {
-            alarmManager.stopAllAudio()
+            if confirmationAcknowledged {
+                confirmationAcknowledged = false
+                UserDefaults.standard.set(false, forKey: "pg_confirmed_alarm_acknowledged")
+            }
+            if nextState == .armed {
+                alarmManager.startArmedStandby()
+            } else {
+                alarmManager.stopAllAudio()
+            }
         }
     }
 
@@ -205,7 +271,12 @@ final class BLEManager: NSObject, ObservableObject {
         espRSSI = nil
         cmdCharacteristic = nil
 
-        if wasArmed {
+        if requiresAuthenticatedSilence || confirmationAcknowledged {
+            currentState = .alarmConfirmed
+            if requiresAuthenticatedSilence {
+                alarmManager.startAlarm()
+            }
+        } else if wasArmed {
             currentState = .alarmLost
             alarmManager.startAlarm()
             postLocalBanner(
@@ -249,8 +320,13 @@ extension BLEManager: CBCentralManagerDelegate {
                 }
             } else {
                 self.isConnected = false
-                self.currentState = .disconnected
-                self.alarmManager.stopAllAudio()
+                if self.requiresAuthenticatedSilence {
+                    self.currentState = .alarmConfirmed
+                    self.alarmManager.startAlarm()
+                } else {
+                    self.currentState = .disconnected
+                    self.alarmManager.stopAllAudio()
+                }
             }
         }
     }
@@ -327,6 +403,9 @@ extension BLEManager: CBPeripheralDelegate {
                     peripheral.setNotifyValue(true, for: char)
                 } else if char.uuid == Self.cmdCharUUID {
                     self.cmdCharacteristic = char
+                    if self.confirmationAcknowledged {
+                        self.writeCommand("ACK_CONFIRMATION")
+                    }
                     if let homeCmd = self.pendingHomePayload {
                         self.writeCommand(homeCmd)
                     }

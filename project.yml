@@ -13,6 +13,7 @@ targets:
       properties:
         UILaunchScreen: {}
         NSBluetoothAlwaysUsageDescription: "PickGuard uses Bluetooth in the background to monitor distance to your bag and sound an alarm if separated."
+        NSFaceIDUsageDescription: "PickGuard uses Face ID to authenticate before silencing a confirmed pickpocket alarm."
         NSLocationWhenInUseUsageDescription: "PickGuard uses your location to automatically arm when you leave home and disarm when you return."
         NSLocationAlwaysAndWhenInUseUsageDescription: "PickGuard uses background location so it can auto-arm and auto-disarm while your phone is locked."
         UIBackgroundModes:

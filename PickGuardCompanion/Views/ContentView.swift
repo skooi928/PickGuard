@@ -39,6 +39,11 @@ struct ContentView: View {
             .sheet(isPresented: $showHomeMapPicker) {
                 HomeMapPickerView()
             }
+            .overlay {
+                if bleManager.requiresAuthenticatedSilence {
+                    authenticatedSilenceView
+                }
+            }
             .alert("Calibrate at 1 Metre", isPresented: $showCalibrateAlert) {
                 Button("Calibrate Now") {
                     bleManager.calibrateAt1Meter()
@@ -48,6 +53,46 @@ struct ContentView: View {
                 Text("Hold your iPhone exactly 1 metre away from the PickGuard ESP32 for 5 seconds, then tap Calibrate Now.")
             }
         }
+    }
+
+    private var authenticatedSilenceView: some View {
+        VStack(spacing: 24) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 64))
+                .foregroundStyle(.orange)
+
+            Text("Pickpocketing Confirmed")
+                .font(.largeTitle.bold())
+                .multilineTextAlignment(.center)
+
+            Text("The phone alarm will continue until you authenticate with Face ID or your iPhone passcode.")
+                .multilineTextAlignment(.center)
+                .foregroundStyle(.secondary)
+
+            Button {
+                Task {
+                    await bleManager.authenticateAndSilence()
+                }
+            } label: {
+                Label("Authenticate to Silence", systemImage: "faceid")
+                    .font(.headline)
+                    .frame(maxWidth: .infinity)
+                    .padding()
+            }
+            .buttonStyle(.borderedProminent)
+
+            if let error = bleManager.authenticationError {
+                Text(error)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+                    .multilineTextAlignment(.center)
+            }
+        }
+        .padding(32)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(.regularMaterial)
+        .background(Color.black.opacity(0.85))
+        .ignoresSafeArea()
     }
 
     // MARK: - Sections
