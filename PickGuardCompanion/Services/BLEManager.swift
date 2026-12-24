@@ -84,10 +84,11 @@ final class BLEManager: NSObject, ObservableObject {
     func sendLocation(_ location: CLLocation) {
         pendingLocation = location
         let payload = String(
-            format: "%.6f,%.6f",
+            format: "GPS:%.6f,%.6f,%.0f",
             locale: Locale(identifier: "en_US_POSIX"),
             location.coordinate.latitude,
-            location.coordinate.longitude
+            location.coordinate.longitude,
+            location.timestamp.timeIntervalSince1970
         )
         writeCommand(payload)
     }
