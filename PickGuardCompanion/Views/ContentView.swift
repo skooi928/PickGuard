@@ -12,6 +12,8 @@ struct ContentView: View {
     @State private var draftLimit: Double = 1.5
     @State private var isDraggingLimit = false
 
+    @State private var draftDeviceName: String = ""
+
     @State private var draftHomeRadius: Double = 50.0
     @State private var isDraggingRadius = false
 
@@ -27,13 +29,13 @@ struct ContentView: View {
                 diagnosticsSection
             }
             .navigationTitle("PickGuard")
-            .onChange(of: bleManager.alertLimitMeters) { _, newValue in
+            .onChange(of: bleManager.alertLimitMeters) { newValue in
                 if !isDraggingLimit { draftLimit = newValue }
             }
-            .onChange(of: bleManager.homeRadiusMeters) { _, newValue in
+            .onChange(of: bleManager.homeRadiusMeters) { newValue in
                 if !isDraggingRadius { draftHomeRadius = newValue }
             }
-            .onChange(of: bleManager.selectedDeviceName) { _, newValue in
+            .onChange(of: bleManager.selectedDeviceName) { newValue in
                 if let newValue { draftDeviceName = newValue }
             }
             .onAppear {
