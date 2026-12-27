@@ -18,6 +18,7 @@ struct ContentView: View {
     var body: some View {
         NavigationStack {
             Form {
+                deviceSection
                 radarSection
                 controlsSection
                 volumeSection
@@ -32,9 +33,13 @@ struct ContentView: View {
             .onChange(of: bleManager.homeRadiusMeters) { _, newValue in
                 if !isDraggingRadius { draftHomeRadius = newValue }
             }
+            .onChange(of: bleManager.selectedDeviceName) { _, newValue in
+                if let newValue { draftDeviceName = newValue }
+            }
             .onAppear {
                 draftLimit = bleManager.alertLimitMeters
                 draftHomeRadius = bleManager.homeRadiusMeters
+                draftDeviceName = bleManager.selectedDeviceName ?? ""
             }
             .sheet(isPresented: $showHomeMapPicker) {
                 HomeMapPickerView()
@@ -96,6 +101,84 @@ struct ContentView: View {
     }
 
     // MARK: - Sections
+
+    private var deviceSection: some View {
+        Section("Bluetooth Device") {
+            if bleManager.isConnected, let name = bleManager.selectedDeviceName {
+                Label("Connected to \(name)", systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+
+                TextField("Bluetooth name", text: $draftDeviceName)
+                    .textInputAutocapitalization(.words)
+                    .autocorrectionDisabled()
+
+                Button("Change Bluetooth Name") {
+                    bleManager.renameConnectedDevice(draftDeviceName)
+                }
+                .disabled(draftDeviceName == bleManager.selectedDeviceName)
+
+                if let error = bleManager.deviceNameError {
+                    Text(error)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                }
+            } else if let name = bleManager.selectedDeviceName {
+                Label("Connecting to \(name)…", systemImage: "antenna.radiowaves.left.and.right")
+                    .foregroundStyle(.secondary)
+            }
+
+            if let error = bleManager.connectionError {
+                Text(error)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+            }
+
+            if bleManager.discoveredDevices.isEmpty {
+                Text(bleManager.isScanning ? "Searching for ESP32-S3 devices…" : "No ESP32-S3 devices found.")
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(bleManager.discoveredDevices) { device in
+                    Button {
+                        bleManager.connect(to: device)
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(device.name)
+                                    .foregroundStyle(.primary)
+                                Text("Signal: \(device.rssi) dBm")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if bleManager.connectedDeviceID == device.id {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(.green)
+                            } else if bleManager.selectedDeviceID == device.id && !bleManager.isConnected {
+                                ProgressView()
+                            }
+                        }
+                    }
+                    .disabled(
+                        !bleManager.bluetoothReady ||
+                        (bleManager.isConnected && bleManager.currentState != .disarmed)
+                    )
+                }
+            }
+
+            Button {
+                bleManager.startScanning()
+            } label: {
+                Label(
+                    bleManager.isScanning ? "Scanning for ESP32-S3 Devices" : "Scan for ESP32-S3 Devices",
+                    systemImage: "arrow.clockwise"
+                )
+            }
+            .disabled(
+                !bleManager.bluetoothReady ||
+                (bleManager.isConnected && bleManager.currentState != .disarmed)
+            )
+        }
+    }
 
     private var radarSection: some View {
         let maxMeters = 12.0

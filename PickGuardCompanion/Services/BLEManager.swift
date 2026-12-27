@@ -4,6 +4,12 @@ import CoreLocation
 import UserNotifications
 import LocalAuthentication
 
+struct DiscoveredBLEDevice: Identifiable {
+    let id: UUID
+    let name: String
+    let rssi: Int
+}
+
 @MainActor
 final class BLEManager: NSObject, ObservableObject {
     nonisolated static let serviceUUID    = CBUUID(string: "4fafc201-1fb5-459e-8fcc-c5c9c331914b")
@@ -14,6 +20,13 @@ final class BLEManager: NSObject, ObservableObject {
     @Published private(set) var currentState: PickGuardState = .disconnected
     @Published private(set) var bluetoothReady = false
     @Published private(set) var isConnected = false
+    @Published private(set) var isScanning = false
+    @Published private(set) var discoveredDevices: [DiscoveredBLEDevice] = []
+    @Published private(set) var selectedDeviceName: String?
+    @Published private(set) var selectedDeviceID: UUID?
+    @Published private(set) var connectedDeviceID: UUID?
+    @Published private(set) var deviceNameError: String?
+    @Published private(set) var connectionError: String?
     @Published private(set) var estimatedDistance: Double?
     @Published private(set) var espRSSI: Int?
     @Published private(set) var alertLimitMeters: Double = 1.5
@@ -28,6 +41,9 @@ final class BLEManager: NSObject, ObservableObject {
 
     private var central: CBCentralManager!
     private var peripheral: CBPeripheral?
+    private var peripheralsByID: [UUID: CBPeripheral] = [:]
+    private var pendingPeripheral: CBPeripheral?
+    private var isSwitchingDevice = false
     private var statusCharacteristic: CBCharacteristic?
     private var cmdCharacteristic: CBCharacteristic?
     private var pendingLocation: CLLocation?
@@ -55,10 +71,78 @@ final class BLEManager: NSObject, ObservableObject {
 
     func startScanning() {
         guard central.state == .poweredOn else { return }
+        discoveredDevices.removeAll()
+        peripheralsByID.removeAll()
+        isScanning = true
         central.scanForPeripherals(
             withServices: [Self.serviceUUID],
             options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]
         )
+    }
+
+    func connect(to device: DiscoveredBLEDevice) {
+        guard bluetoothReady,
+              let target = peripheralsByID[device.id],
+              !requiresAuthenticatedSilence,
+              currentState != .alarmConfirmed else { return }
+        guard !isConnected || currentState == .disarmed else {
+            connectionError = "Disarm the current device before switching."
+            return
+        }
+
+        connectionError = nil
+        deviceNameError = nil
+        selectedDeviceID = device.id
+        selectedDeviceName = device.name
+        central.stopScan()
+        isScanning = false
+
+        if peripheral?.identifier == target.identifier {
+            if target.state != .connected {
+                target.delegate = self
+                central.connect(target, options: nil)
+            }
+            return
+        }
+
+        if let current = peripheral, current.state == .connected {
+            pendingPeripheral = target
+            isSwitchingDevice = true
+            isConnected = false
+            connectedDeviceID = nil
+            central.cancelPeripheralConnection(current)
+        } else {
+            if let current = peripheral {
+                central.cancelPeripheralConnection(current)
+            }
+            peripheral = target
+            target.delegate = self
+            central.connect(target, options: nil)
+        }
+    }
+
+    func renameConnectedDevice(_ requestedName: String) {
+        let name = requestedName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let allowedCharacters = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _-")
+        guard name.utf8.count <= 20,
+              !name.isEmpty,
+              name.unicodeScalars.allSatisfy({ allowedCharacters.contains($0) }) else {
+            deviceNameError = "Use 1–20 letters, numbers, spaces, hyphens, or underscores."
+            return
+        }
+        guard isConnected, let id = connectedDeviceID else {
+            deviceNameError = "Connect to an ESP32-S3 device before renaming it."
+            return
+        }
+        guard cmdCharacteristic != nil else {
+            deviceNameError = "The Bluetooth connection is still being prepared. Try again shortly."
+            return
+        }
+
+        deviceNameError = nil
+        selectedDeviceName = name
+        UserDefaults.standard.set(name, forKey: "pg_device_name_\(id.uuidString)")
+        writeCommand("NAME:\(name)")
     }
 
     // MARK: - Remote Dashboard Controls over BLE
@@ -267,6 +351,7 @@ final class BLEManager: NSObject, ObservableObject {
     private func handleUnexpectedDisconnect() {
         let wasArmed = (currentState == .armed || currentState == .alarmDistance)
         isConnected = false
+        connectedDeviceID = nil
         estimatedDistance = nil
         espRSSI = nil
         cmdCharacteristic = nil
@@ -319,7 +404,14 @@ extension BLEManager: CBCentralManagerDelegate {
                     self.startScanning()
                 }
             } else {
+                self.isScanning = false
                 self.isConnected = false
+                self.connectedDeviceID = nil
+                if self.isSwitchingDevice, let pending = self.pendingPeripheral {
+                    self.peripheral = pending
+                    self.pendingPeripheral = nil
+                    self.isSwitchingDevice = false
+                }
                 if self.requiresAuthenticatedSilence {
                     self.currentState = .alarmConfirmed
                     self.alarmManager.startAlarm()
@@ -337,8 +429,13 @@ extension BLEManager: CBCentralManagerDelegate {
         Task { @MainActor in
             self.peripheral = restored
             restored.delegate = self
+            self.selectedDeviceID = restored.identifier
+            self.selectedDeviceName = UserDefaults.standard.string(
+                forKey: "pg_device_name_\(restored.identifier.uuidString)"
+            ) ?? restored.name ?? "PickGuard ESP32-S3"
             if restored.state == .connected {
                 self.isConnected = true
+                self.connectedDeviceID = restored.identifier
                 restored.discoverServices([Self.serviceUUID])
             } else {
                 central.connect(restored, options: nil)
@@ -352,20 +449,42 @@ extension BLEManager: CBCentralManagerDelegate {
         advertisementData: [String: Any],
         rssi RSSI: NSNumber
     ) {
-        let name = peripheral.name ?? (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? ""
-        guard name == "PickGuard" || advertisementData[CBAdvertisementDataServiceUUIDsKey] != nil else { return }
+        guard let serviceUUIDs = advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID],
+              serviceUUIDs.contains(Self.serviceUUID),
+              let manufacturerData = advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data,
+              manufacturerData.range(of: Data("PGS3".utf8)) != nil else { return }
 
+        let advertisedName = advertisementData[CBAdvertisementDataLocalNameKey] as? String
+            ?? peripheral.name
+            ?? "PickGuard ESP32-S3"
+        let rssiValue = RSSI.intValue
         Task { @MainActor in
-            self.peripheral = peripheral
-            peripheral.delegate = self
-            central.stopScan()
-            central.connect(peripheral, options: nil)
+            self.peripheralsByID[peripheral.identifier] = peripheral
+            let savedName = UserDefaults.standard.string(
+                forKey: "pg_device_name_\(peripheral.identifier.uuidString)"
+            )
+            let device = DiscoveredBLEDevice(
+                id: peripheral.identifier,
+                name: savedName ?? advertisedName,
+                rssi: rssiValue
+            )
+            if let index = self.discoveredDevices.firstIndex(where: { $0.id == device.id }) {
+                self.discoveredDevices[index] = device
+            } else {
+                self.discoveredDevices.append(device)
+            }
         }
     }
 
     nonisolated func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         Task { @MainActor in
+            guard self.peripheral?.identifier == peripheral.identifier else {
+                central.cancelPeripheralConnection(peripheral)
+                return
+            }
             self.isConnected = true
+            self.connectedDeviceID = peripheral.identifier
+            self.connectionError = nil
             peripheral.discoverServices([Self.serviceUUID])
         }
     }
@@ -376,7 +495,41 @@ extension BLEManager: CBCentralManagerDelegate {
         error: Error?
     ) {
         Task { @MainActor in
+            if self.isSwitchingDevice, self.peripheral?.identifier == peripheral.identifier {
+                self.isSwitchingDevice = false
+                self.isConnected = false
+                self.connectedDeviceID = nil
+                self.estimatedDistance = nil
+                self.espRSSI = nil
+                self.statusCharacteristic = nil
+                self.cmdCharacteristic = nil
+                self.currentState = .disconnected
+                if let next = self.pendingPeripheral {
+                    self.pendingPeripheral = nil
+                    self.peripheral = next
+                    next.delegate = self
+                    central.connect(next, options: nil)
+                }
+                return
+            }
+            guard self.peripheral?.identifier == peripheral.identifier else { return }
             self.handleUnexpectedDisconnect()
+        }
+    }
+
+    nonisolated func centralManager(
+        _ central: CBCentralManager,
+        didFailToConnect peripheral: CBPeripheral,
+        error: Error?
+    ) {
+        Task { @MainActor in
+            guard self.peripheral?.identifier == peripheral.identifier else { return }
+            self.isConnected = false
+            self.connectedDeviceID = nil
+            self.selectedDeviceID = nil
+            self.selectedDeviceName = nil
+            self.connectionError = error?.localizedDescription ?? "Could not connect to the selected device."
+            self.startScanning()
         }
     }
 }
