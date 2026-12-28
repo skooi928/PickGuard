@@ -1,0 +1,24 @@
+# ---- Secrets: never commit these -------------------------------------------
+AntiTheftBLE/secrets.h
+.env
+**/.env
+*.pem
+*.key
+
+# ---- Runtime data and local files ------------------------------------------
+VM Code/alerts.db
+VM Code/venv/
+VM Code/web/
+__pycache__/
+*.pyc
+dashboard-web.zip
+
+# ---- Flutter / web build output ---------------------------------------------
+VM Code/dashboard/.dart_tool/
+VM Code/dashboard/build/
+VM Code/dashboard/.flutter-plugins-dependencies
+VM Code/dashboard/.idea/
+*.iml
+
+# ---- macOS / editor ---------------------------------------------------------
+.DS_Store
