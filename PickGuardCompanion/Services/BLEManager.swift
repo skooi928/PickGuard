@@ -35,6 +35,12 @@ final class BLEManager: NSObject, ObservableObject {
     @Published private(set) var homeDistanceMeters: Double?
     @Published private(set) var savedHomeCoordinate: CLLocationCoordinate2D?
     @Published private(set) var espVolume: Int = 100
+    @Published private(set) var savedWifiSsid: String =
+        UserDefaults.standard.string(forKey: "pg_wifi_ssid") ?? ""
+    @Published private(set) var savedWifiPassword: String =
+        UserDefaults.standard.string(forKey: "pg_wifi_pass") ?? ""
+    @Published private(set) var espWifiState: Int = 0
+    @Published private(set) var wifiError: String?
     @Published private(set) var requiresAuthenticatedSilence =
         UserDefaults.standard.bool(forKey: "pg_confirmed_alarm_pending")
     @Published private(set) var authenticationError: String?
@@ -51,10 +57,14 @@ final class BLEManager: NSObject, ObservableObject {
     private let alarmManager: AlarmAudioManager
     private var confirmationAcknowledged =
         UserDefaults.standard.bool(forKey: "pg_confirmed_alarm_acknowledged")
+    private var lastDeviceID: UUID? =
+        UserDefaults.standard.string(forKey: "pg_last_device_id").flatMap(UUID.init(uuidString:))
+    private var autoConnectHandled = false
 
     init(alarmManager: AlarmAudioManager) {
         self.alarmManager = alarmManager
         super.init()
+        loadSavedSettings()
         loadSavedHome()
         if requiresAuthenticatedSilence || confirmationAcknowledged {
             currentState = .alarmConfirmed
@@ -69,8 +79,9 @@ final class BLEManager: NSObject, ObservableObject {
         )
     }
 
-    func startScanning() {
+    func startScanning(resetAutoConnect: Bool = true) {
         guard central.state == .poweredOn else { return }
+        if resetAutoConnect { autoConnectHandled = false }
         discoveredDevices.removeAll()
         peripheralsByID.removeAll()
         isScanning = true
@@ -78,6 +89,29 @@ final class BLEManager: NSObject, ObservableObject {
             withServices: [Self.serviceUUID],
             options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]
         )
+    }
+
+    private func rememberLastDevice(_ peripheral: CBPeripheral) {
+        lastDeviceID = peripheral.identifier
+        autoConnectHandled = true
+        UserDefaults.standard.set(peripheral.identifier.uuidString, forKey: "pg_last_device_id")
+        if let name = selectedDeviceName ?? peripheral.name {
+            UserDefaults.standard.set(name, forKey: "pg_last_device_name")
+        }
+    }
+
+    private func autoConnectIfNeeded(to device: DiscoveredBLEDevice) {
+        guard !autoConnectHandled,
+              device.id == lastDeviceID,
+              bluetoothReady,
+              !isConnected,
+              !isSwitchingDevice,
+              pendingPeripheral == nil,
+              currentState == .disconnected,
+              !requiresAuthenticatedSilence,
+              !confirmationAcknowledged else { return }
+        autoConnectHandled = true
+        connect(to: device)
     }
 
     func connect(to device: DiscoveredBLEDevice) {
@@ -154,23 +188,53 @@ final class BLEManager: NSObject, ObservableObject {
     func stepEspVolume(by delta: Int) {
         let next = min(max(espVolume + delta, 0), 100)
         espVolume = next
+        UserDefaults.standard.set(next, forKey: "pg_esp_volume")
         writeCommand("VOL:\(next)")
     }
 
     func setAlertLimit(_ meters: Double) {
         let clamped = min(max(meters, 0.5), 20.0)
         alertLimitMeters = clamped
+        UserDefaults.standard.set(clamped, forKey: "pg_alert_limit")
         writeCommand(String(format: "LIMIT:%.1f", locale: Locale(identifier: "en_US_POSIX"), clamped))
     }
 
     func setHomeRadius(_ meters: Double) {
         let clamped = min(max(meters, 20.0), 500.0)
         homeRadiusMeters = clamped
+        UserDefaults.standard.set(clamped, forKey: "pg_home_radius")
         writeCommand(String(format: "HRAD:%.0f", locale: Locale(identifier: "en_US_POSIX"), clamped))
     }
 
     func calibrateAt1Meter() {
         writeCommand("CAL")
+    }
+
+    func setWifiCredentials(ssid rawSsid: String, password: String) {
+        let ssid = rawSsid.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !ssid.isEmpty, ssid.count <= 32 else {
+            wifiError = "Enter the iPhone hotspot name (1-32 characters)."
+            return
+        }
+        guard !ssid.contains(",") && !password.contains(",") else {
+            wifiError = "The hotspot name and password cannot contain a comma."
+            return
+        }
+        guard password.count <= 64 else {
+            wifiError = "The hotspot password must be 64 characters or less."
+            return
+        }
+        guard isConnected, cmdCharacteristic != nil else {
+            wifiError = "Connect to the ESP32 before sending Wi-Fi settings."
+            return
+        }
+        wifiError = nil
+        savedWifiSsid = ssid
+        savedWifiPassword = password
+        espWifiState = 1
+        UserDefaults.standard.set(ssid, forKey: "pg_wifi_ssid")
+        UserDefaults.standard.set(password, forKey: "pg_wifi_pass")
+        writeCommand("WIFI:\(ssid),\(password)")
     }
 
     func manualSilence() {
@@ -246,6 +310,38 @@ final class BLEManager: NSObject, ObservableObject {
         writeCommand("CLEAR_HOME")
     }
 
+    private func loadSavedSettings() {
+        let defaults = UserDefaults.standard
+        if let savedLimit = defaults.object(forKey: "pg_alert_limit") as? Double {
+            alertLimitMeters = min(max(savedLimit, 0.5), 20.0)
+        }
+        if let savedRadius = defaults.object(forKey: "pg_home_radius") as? Double {
+            homeRadiusMeters = min(max(savedRadius, 20.0), 500.0)
+        }
+        if defaults.object(forKey: "pg_esp_volume") != nil {
+            espVolume = min(max(defaults.integer(forKey: "pg_esp_volume"), 0), 100)
+        }
+    }
+
+    private func pushSavedSettings() {
+        let defaults = UserDefaults.standard
+        var commands: [String] = []
+        if let limit = defaults.object(forKey: "pg_alert_limit") as? Double {
+            commands.append(String(format: "LIMIT:%.1f", locale: Locale(identifier: "en_US_POSIX"), limit))
+        }
+        if let radius = defaults.object(forKey: "pg_home_radius") as? Double {
+            commands.append(String(format: "HRAD:%.0f", locale: Locale(identifier: "en_US_POSIX"), radius))
+        }
+        if defaults.object(forKey: "pg_esp_volume") != nil {
+            commands.append("VOL:\(defaults.integer(forKey: "pg_esp_volume"))")
+        }
+        for (index, command) in commands.enumerated() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15 * Double(index + 1)) { [weak self] in
+                self?.writeCommand(command)
+            }
+        }
+    }
+
     private func loadSavedHome() {
         if UserDefaults.standard.bool(forKey: "pg_home_set") {
             let lat = UserDefaults.standard.double(forKey: "pg_home_lat")
@@ -273,7 +369,7 @@ final class BLEManager: NSObject, ObservableObject {
 
     // MARK: - Telemetry & State Machine Parsing
 
-    // Expected format: STATE,dist,rssi,limit,tx1m,hrad,hset,hdist,vol
+    // Expected format: STATE,dist,rssi,limit,tx1m,hrad,hset,hdist,vol,wifi
     private func parseTelemetry(_ raw: String) {
         let parts = raw.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ",")
         guard let stateToken = parts.first,
@@ -310,6 +406,10 @@ final class BLEManager: NSObject, ObservableObject {
 
         if parts.count >= 9, let vol = Int(parts[8]) {
             espVolume = vol
+        }
+
+        if parts.count >= 10, let wifi = Int(parts[9]) {
+            espWifiState = wifi
         }
 
         if nextState == .alarmConfirmed {
@@ -376,7 +476,7 @@ final class BLEManager: NSObject, ObservableObject {
         if let p = peripheral {
             central.connect(p, options: nil)
         } else {
-            startScanning()
+            startScanning(resetAutoConnect: false)
         }
     }
 
@@ -401,7 +501,7 @@ extension BLEManager: CBCentralManagerDelegate {
                 if let p = self.peripheral, p.state != .connected {
                     central.connect(p, options: nil)
                 } else {
-                    self.startScanning()
+                    self.startScanning(resetAutoConnect: false)
                 }
             } else {
                 self.isScanning = false
@@ -433,6 +533,7 @@ extension BLEManager: CBCentralManagerDelegate {
             self.selectedDeviceName = UserDefaults.standard.string(
                 forKey: "pg_device_name_\(restored.identifier.uuidString)"
             ) ?? restored.name ?? "PickGuard ESP32-S3"
+            self.rememberLastDevice(restored)
             if restored.state == .connected {
                 self.isConnected = true
                 self.connectedDeviceID = restored.identifier
@@ -473,6 +574,7 @@ extension BLEManager: CBCentralManagerDelegate {
             } else {
                 self.discoveredDevices.append(device)
             }
+            self.autoConnectIfNeeded(to: device)
         }
     }
 
@@ -485,6 +587,7 @@ extension BLEManager: CBCentralManagerDelegate {
             self.isConnected = true
             self.connectedDeviceID = peripheral.identifier
             self.connectionError = nil
+            self.rememberLastDevice(peripheral)
             peripheral.discoverServices([Self.serviceUUID])
         }
     }
@@ -529,7 +632,7 @@ extension BLEManager: CBCentralManagerDelegate {
             self.selectedDeviceID = nil
             self.selectedDeviceName = nil
             self.connectionError = error?.localizedDescription ?? "Could not connect to the selected device."
-            self.startScanning()
+            self.startScanning(resetAutoConnect: false)
         }
     }
 }
@@ -565,6 +668,14 @@ extension BLEManager: CBPeripheralDelegate {
                     if let loc = self.pendingLocation {
                         self.sendLocation(loc)
                     }
+                    // Send the saved hotspot / Wi-Fi settings again on every connect.
+                    if let savedSsid = UserDefaults.standard.string(forKey: "pg_wifi_ssid"),
+                       !savedSsid.isEmpty {
+                        let savedPass = UserDefaults.standard.string(forKey: "pg_wifi_pass") ?? ""
+                        self.writeCommand("WIFI:\(savedSsid),\(savedPass)")
+                    }
+                    // Send the saved threshold, home radius and volume again on every connect.
+                    self.pushSavedSettings()
                 }
             }
         }

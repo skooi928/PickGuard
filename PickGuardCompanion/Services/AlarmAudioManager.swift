@@ -7,7 +7,11 @@ import UIKit
 @MainActor
 final class AlarmAudioManager: ObservableObject {
     @Published private(set) var isPlaying = false
-    @Published var forceMaxVolume = true
+    @Published var forceMaxVolume = true {
+        didSet {
+            UserDefaults.standard.set(forceMaxVolume, forKey: "pg_force_max_volume")
+        }
+    }
 
     private var audioEngine: AVAudioEngine?
     private var playerNode: AVAudioPlayerNode?
@@ -18,6 +22,11 @@ final class AlarmAudioManager: ObservableObject {
     private var previousVolume: Float?
 
     init() {
+        if UserDefaults.standard.object(forKey: "pg_force_max_volume") != nil {
+            forceMaxVolume = UserDefaults.standard.bool(forKey: "pg_force_max_volume")
+        } else {
+            forceMaxVolume = true
+        }
         configureAudioSession()
         installVolumeController()
         setupAudioEngine()
