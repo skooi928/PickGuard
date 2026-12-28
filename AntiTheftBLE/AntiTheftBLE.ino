@@ -398,10 +398,17 @@ void publishPendingIncident(unsigned long now) {
   }
 
   char payload[256];
-  snprintf(payload, sizeof(payload),
-           "{\"event\":\"pickpocket_confirmed\",\"latitude\":%.6f,"
-           "\"longitude\":%.6f,\"timestamp\":\"%s\",\"model\":\"%s\"}",
-           incidentLat, incidentLon, timestamp, phoneModel.c_str());
+  if (phoneModel.length() > 0) {
+    snprintf(payload, sizeof(payload),
+             "{\"event\":\"pickpocket_confirmed\",\"latitude\":%.6f,"
+             "\"longitude\":%.6f,\"timestamp\":\"%s\",\"model\":\"%s\"}",
+             incidentLat, incidentLon, timestamp, phoneModel.c_str());
+  } else {
+    snprintf(payload, sizeof(payload),
+             "{\"event\":\"pickpocket_confirmed\",\"latitude\":%.6f,"
+             "\"longitude\":%.6f,\"timestamp\":\"%s\"}",
+             incidentLat, incidentLon, timestamp);
+  }
   if (mqttClient.publish(MQTT_TOPIC, payload)) {
     pendingIncidentPublish = false;
     Serial.printf("Published pickpocket confirmation to %s\n", MQTT_TOPIC);
@@ -538,10 +545,8 @@ class CmdCallbacks : public BLECharacteristicCallbacks {
         }
       }
       clean.trim();
-      if (clean.length() > 0) {
-        pendingPhoneModel = clean;
-        pendingPhoneModelChange = true;
-      }
+      pendingPhoneModel = clean;
+      pendingPhoneModelChange = true;
     } else if (val == "ACK_CONFIRMATION") {
       pendingConfirmationAck = true;
     } else if (val == "CAL") {

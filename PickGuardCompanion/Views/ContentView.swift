@@ -73,6 +73,7 @@ struct ContentView: View {
         NavigationStack {
             Form {
                 volumeSection
+                phoneModelSharingSection
                 thresholdSection
                 geofenceSection
                 diagnosticsSection
@@ -361,6 +362,18 @@ struct ContentView: View {
                 Label("Calibrate Signal at 1 m", systemImage: "tuningfork")
             }
             .disabled(!bleManager.isConnected)
+        }
+    }
+
+    private var phoneModelSharingSection: some View {
+        Section("Privacy") {
+            Toggle(
+                "Share My Phone Model",
+                isOn: Binding(
+                    get: { bleManager.sharePhoneModel },
+                    set: { bleManager.setSharePhoneModel($0) }
+                )
+            )
         }
     }
 

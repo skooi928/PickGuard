@@ -36,6 +36,8 @@ final class BLEManager: NSObject, ObservableObject {
     @Published private(set) var homeDistanceMeters: Double?
     @Published private(set) var savedHomeCoordinate: CLLocationCoordinate2D?
     @Published private(set) var espVolume: Int = 100
+    @Published private(set) var sharePhoneModel =
+        UserDefaults.standard.object(forKey: "pg_share_phone_model") as? Bool ?? false
     @Published private(set) var requiresAuthenticatedSilence =
         UserDefaults.standard.bool(forKey: "pg_confirmed_alarm_pending")
     @Published private(set) var authenticationError: String?
@@ -185,6 +187,12 @@ final class BLEManager: NSObject, ObservableObject {
         espVolume = next
         UserDefaults.standard.set(next, forKey: "pg_esp_volume")
         writeCommand("VOL:\(next)")
+    }
+
+    func setSharePhoneModel(_ share: Bool) {
+        sharePhoneModel = share
+        UserDefaults.standard.set(share, forKey: "pg_share_phone_model")
+        writeCommand(share ? "MODEL:\(Self.phoneModelName())" : "MODEL:")
     }
 
     func setAlertLimit(_ meters: Double) {
@@ -671,8 +679,10 @@ extension BLEManager: CBPeripheralDelegate {
                     }
                     // Send the saved threshold, home radius and volume again on every connect.
                     self.pushSavedSettings()
-                    // Send this phone's model name for the alert dashboard.
-                    self.writeCommand("MODEL:\(Self.phoneModelName())")
+                    // Send the phone model preference on every connection.
+                    self.writeCommand(
+                        self.sharePhoneModel ? "MODEL:\(Self.phoneModelName())" : "MODEL:"
+                    )
                 }
             }
         }
