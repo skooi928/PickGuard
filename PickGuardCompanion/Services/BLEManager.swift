@@ -35,12 +35,6 @@ final class BLEManager: NSObject, ObservableObject {
     @Published private(set) var homeDistanceMeters: Double?
     @Published private(set) var savedHomeCoordinate: CLLocationCoordinate2D?
     @Published private(set) var espVolume: Int = 100
-    @Published private(set) var savedWifiSsid: String =
-        UserDefaults.standard.string(forKey: "pg_wifi_ssid") ?? ""
-    @Published private(set) var savedWifiPassword: String =
-        UserDefaults.standard.string(forKey: "pg_wifi_pass") ?? ""
-    @Published private(set) var espWifiState: Int = 0
-    @Published private(set) var wifiError: String?
     @Published private(set) var requiresAuthenticatedSilence =
         UserDefaults.standard.bool(forKey: "pg_confirmed_alarm_pending")
     @Published private(set) var authenticationError: String?
@@ -210,33 +204,6 @@ final class BLEManager: NSObject, ObservableObject {
         writeCommand("CAL")
     }
 
-    func setWifiCredentials(ssid rawSsid: String, password: String) {
-        let ssid = rawSsid.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !ssid.isEmpty, ssid.count <= 32 else {
-            wifiError = "Enter the iPhone hotspot name (1-32 characters)."
-            return
-        }
-        guard !ssid.contains(",") && !password.contains(",") else {
-            wifiError = "The hotspot name and password cannot contain a comma."
-            return
-        }
-        guard password.count <= 64 else {
-            wifiError = "The hotspot password must be 64 characters or less."
-            return
-        }
-        guard isConnected, cmdCharacteristic != nil else {
-            wifiError = "Connect to the ESP32 before sending Wi-Fi settings."
-            return
-        }
-        wifiError = nil
-        savedWifiSsid = ssid
-        savedWifiPassword = password
-        espWifiState = 1
-        UserDefaults.standard.set(ssid, forKey: "pg_wifi_ssid")
-        UserDefaults.standard.set(password, forKey: "pg_wifi_pass")
-        writeCommand("WIFI:\(ssid),\(password)")
-    }
-
     func manualSilence() {
         guard !requiresAuthenticatedSilence else { return }
         alarmManager.stopAlarm(resumeStandby: currentState == .armed)
@@ -369,7 +336,7 @@ final class BLEManager: NSObject, ObservableObject {
 
     // MARK: - Telemetry & State Machine Parsing
 
-    // Expected format: STATE,dist,rssi,limit,tx1m,hrad,hset,hdist,vol,wifi
+    // Expected format: STATE,dist,rssi,limit,tx1m,hrad,hset,hdist,vol
     private func parseTelemetry(_ raw: String) {
         let parts = raw.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ",")
         guard let stateToken = parts.first,
@@ -406,10 +373,6 @@ final class BLEManager: NSObject, ObservableObject {
 
         if parts.count >= 9, let vol = Int(parts[8]) {
             espVolume = vol
-        }
-
-        if parts.count >= 10, let wifi = Int(parts[9]) {
-            espWifiState = wifi
         }
 
         if nextState == .alarmConfirmed {
@@ -667,12 +630,6 @@ extension BLEManager: CBPeripheralDelegate {
                     }
                     if let loc = self.pendingLocation {
                         self.sendLocation(loc)
-                    }
-                    // Send the saved hotspot / Wi-Fi settings again on every connect.
-                    if let savedSsid = UserDefaults.standard.string(forKey: "pg_wifi_ssid"),
-                       !savedSsid.isEmpty {
-                        let savedPass = UserDefaults.standard.string(forKey: "pg_wifi_pass") ?? ""
-                        self.writeCommand("WIFI:\(savedSsid),\(savedPass)")
                     }
                     // Send the saved threshold, home radius and volume again on every connect.
                     self.pushSavedSettings()

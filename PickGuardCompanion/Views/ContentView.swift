@@ -13,8 +13,6 @@ struct ContentView: View {
     @State private var isDraggingLimit = false
 
     @State private var draftDeviceName: String = ""
-    @State private var draftWifiSsid: String = ""
-    @State private var draftWifiPassword: String = ""
 
     @State private var draftHomeRadius: Double = 50.0
     @State private var isDraggingRadius = false
@@ -39,8 +37,6 @@ struct ContentView: View {
             draftLimit = bleManager.alertLimitMeters
             draftHomeRadius = bleManager.homeRadiusMeters
             draftDeviceName = bleManager.selectedDeviceName ?? ""
-            draftWifiSsid = bleManager.savedWifiSsid
-            draftWifiPassword = bleManager.savedWifiPassword
         }
         .sheet(isPresented: $showHomeMapPicker) {
             HomeMapPickerView()
@@ -79,7 +75,6 @@ struct ContentView: View {
                 volumeSection
                 thresholdSection
                 geofenceSection
-                wifiSection
                 diagnosticsSection
             }
             .navigationTitle("Settings")
@@ -428,60 +423,6 @@ struct ContentView: View {
                 )
                 .disabled(!bleManager.isConnected)
             }
-        }
-    }
-
-    private var wifiSection: some View {
-        let statusText: String = {
-            switch bleManager.espWifiState {
-            case 2: return bleManager.savedWifiSsid.isEmpty ? "Connected" : "Connected to \(bleManager.savedWifiSsid)"
-            case 1: return "Connecting…"
-            default: return "Not set"
-            }
-        }()
-        let statusColor: Color = {
-            switch bleManager.espWifiState {
-            case 2: return .green
-            case 1: return .orange
-            default: return .secondary
-            }
-        }()
-
-        return Section("ESP32 Internet (iPhone Hotspot)") {
-            TextField("Hotspot name (this iPhone's name)", text: $draftWifiSsid)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-
-            SecureField("Hotspot password", text: $draftWifiPassword)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-
-            Button {
-                bleManager.setWifiCredentials(ssid: draftWifiSsid, password: draftWifiPassword)
-            } label: {
-                Label("Send Hotspot to ESP32", systemImage: "wifi")
-            }
-            .disabled(
-                !bleManager.isConnected ||
-                draftWifiSsid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            )
-
-            HStack {
-                Text("ESP32 Wi-Fi")
-                Spacer()
-                Text(statusText)
-                    .foregroundStyle(statusColor)
-            }
-
-            if let error = bleManager.wifiError {
-                Text(error)
-                    .font(.footnote)
-                    .foregroundStyle(.red)
-            }
-
-            Text("Turn on Personal Hotspot and Maximize Compatibility on this iPhone first. The ESP32 joins the hotspot over 2.4 GHz Wi-Fi. The app sends the saved hotspot to the ESP32 each time it connects.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
         }
     }
 
